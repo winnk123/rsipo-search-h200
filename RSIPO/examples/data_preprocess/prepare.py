@@ -41,30 +41,45 @@ if __name__ == '__main__':
     See details: https://github.com/langfengQ/verl-agent?tab=readme-ov-file#2-data-preparation
     """
 
-    if os.path.isdir(data_source):
-        dataset = datasets.load_from_disk(data_source)
+    if args.mode == 'text':
+        os.makedirs(args.local_dir, exist_ok=True)
+        train_rows = [{
+            "data_source": "text",
+            "prompt": [{"role": "user", "content": ""}],
+            "ability": "agent",
+            "extra_info": {"split": "train", "index": idx},
+        } for idx in range(args.train_data_size)]
+        test_rows = [{
+            "data_source": "text",
+            "prompt": [{"role": "user", "content": ""}],
+            "ability": "agent",
+            "extra_info": {"split": "test", "index": idx},
+        } for idx in range(args.val_data_size)]
+        train_dataset = datasets.Dataset.from_list(train_rows)
+        test_dataset = datasets.Dataset.from_list(test_rows)
     else:
-        dataset = datasets.load_dataset(hf_data_source)
+        if os.path.isdir(data_source):
+            dataset = datasets.load_from_disk(data_source)
+        else:
+            dataset = datasets.load_dataset(hf_data_source)
 
+        train_dataset = dataset['train'].select(range(args.train_data_size))
+        test_dataset = dataset['test'].select(range(args.val_data_size))
 
-    train_dataset = dataset['train'].select(range(args.train_data_size))
-    test_dataset = dataset['test'].select(range(args.val_data_size))
+        instruction_following = {
+            "visual": "<image>",
+            "text": "",
+            }
 
-    instruction_following = {
-        "visual": "<image>",
-        "text": "",
-        }
+        # add a row to each data item that represents a unique id
+        def make_map_fn(split):
 
-    # add a row to each data item that represents a unique id
-    def make_map_fn(split):
+            def process_fn(example, idx):
+                problem = example.pop('problem')
+                prompt = instruction_following[args.mode]
+                # answer = example.pop('answer')
+                images = example.pop('images')
 
-        def process_fn(example, idx):
-            problem = example.pop('problem')
-            prompt = instruction_following[args.mode]
-            # answer = example.pop('answer')
-            images = example.pop('images')
-
-            if args.mode == 'visual':
                 data = {
                     "data_source": args.mode,
                     "prompt": [{
@@ -78,25 +93,12 @@ if __name__ == '__main__':
                         'index': idx,
                     }
                 }
-            else:
-                data = {
-                    "data_source": args.mode,
-                    "prompt": [{
-                        "role": "user",
-                        "content": prompt,
-                    }],
-                    "ability": "agent",
-                    "extra_info": {
-                        'split': split,
-                        'index': idx,
-                    }
-                }
-            return data
+                return data
 
-        return process_fn
+            return process_fn
 
-    train_dataset = train_dataset.map(function=make_map_fn('train'), with_indices=True, num_proc=8)
-    test_dataset = test_dataset.map(function=make_map_fn('test'), with_indices=True, num_proc=8)
+        train_dataset = train_dataset.map(function=make_map_fn('train'), with_indices=True, num_proc=8)
+        test_dataset = test_dataset.map(function=make_map_fn('test'), with_indices=True, num_proc=8)
 
     local_dir = args.local_dir
     hdfs_dir = args.hdfs_dir

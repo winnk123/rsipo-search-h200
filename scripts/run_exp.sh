@@ -62,7 +62,10 @@ export ALFWORLD_DATA="${ALFWORLD_DATA:-$WORKSPACE/data/alfworld}"
 export HF_HOME="${HF_HOME:-$WORKSPACE/data/cache/hf}"
 export TORCH_HOME="${TORCH_HOME:-$WORKSPACE/data/cache/torch}"
 export TMPDIR="${TMPDIR:-$WORKSPACE/data/cache/tmp}"
-export RAY_TMPDIR="${RAY_TMPDIR:-$WORKSPACE/data/cache/ray}"
+# Keep Ray AF_UNIX socket path short (<107 bytes kernel limit) while storing data on data disk via symlink
+mkdir -p "$WORKSPACE/data/cache/ray" "$TMPDIR"
+ln -sfn "$WORKSPACE/data/cache/ray" /tmp/r
+export RAY_TMPDIR="/tmp/r"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
 export WANDB_MODE=offline
@@ -312,9 +315,8 @@ if [[ "$RC" == "0" ]]; then
     step_name="$(basename "$ckpt")"
     out_hf="$RUN_DIR/exports_hf/$step_name"
     if [[ ! -f "$out_hf/config.json" ]]; then
-      python3 "$RSIPO_CODE/scripts/model_merger.py" \
+      python3 "$RSIPO_CODE/scripts/model_merger.py" merge \
         --backend fsdp \
-        --hf_model_path "$MODEL_PATH" \
         --local_dir "$ckpt/actor" \
         --target_dir "$out_hf" || true
     fi

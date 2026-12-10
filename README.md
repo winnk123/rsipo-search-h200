@@ -41,9 +41,11 @@ pip install --upgrade pip wheel setuptools
 # H200 (sm_90) 推荐使用 CUDA 12.4 / 12.6 预编译轮子
 pip install torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0 \
   --index-url https://download.pytorch.org/whl/cu124
-pip install vllm==0.8.5 transformers==4.51.3 "ray[default]==2.46.0" \
+pip install vllm==0.8.5 transformers==4.51.3 "huggingface_hub>=0.30.0,<1.0" tokenizers==0.21.4 "ray[default]==2.46.0" \
   fastapi==0.115.12 starlette==0.46.2 pydantic==2.10.6 \
-  omegaconf hydra-core tensordict codetiming ninja packaging
+  "tensordict>=0.8.0,<=0.10.0,!=0.9.0" \
+  accelerate==1.6.0 datasets==3.6.0 dill peft==0.15.2 "pyarrow>=19.0.0" pybind11 pylatexenc torchdata wandb==0.19.11 \
+  protobuf==4.25.8 omegaconf hydra-core codetiming ninja packaging modelscope
 pip install flash-attn==2.7.3 --no-build-isolation
 pip install -e "$WORK_ROOT/RSIPO"
 
