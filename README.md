@@ -42,6 +42,7 @@ pip install --upgrade pip wheel setuptools
 pip install torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0 \
   --index-url https://download.pytorch.org/whl/cu124
 pip install vllm==0.8.5 transformers==4.51.3 "ray[default]==2.46.0" \
+  fastapi==0.115.12 starlette==0.46.2 pydantic==2.10.6 \
   omegaconf hydra-core tensordict codetiming ninja packaging
 pip install flash-attn==2.7.3 --no-build-isolation
 pip install -e "$WORK_ROOT/RSIPO"

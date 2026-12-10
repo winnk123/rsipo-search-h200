@@ -13,7 +13,11 @@ if [[ -f "$ENV_FILE" ]]; then
     set +a
 fi
 
-CONDA_ENV="${CONDA_ENV:-skillrl}"
+if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+    CONDA_ENV=""
+else
+    CONDA_ENV="${CONDA_ENV-skillrl}"
+fi
 if [[ -n "$CONDA_ENV" && "${CONDA_DEFAULT_ENV:-}" != "$CONDA_ENV" ]]; then
     if ! command -v conda >/dev/null 2>&1; then
         echo "conda is required to activate environment: $CONDA_ENV" >&2
