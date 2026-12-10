@@ -1,0 +1,17 @@
+# Runtime data, weights, caches, and logs (never commit)
+data/
+logs/
+*.safetensors
+*.bin
+*.pt
+*.ckpt
+*.parquet
+*.index
+*.jsonl
+.env
+.DS_Store
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+wandb/

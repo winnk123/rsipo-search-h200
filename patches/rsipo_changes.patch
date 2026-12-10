@@ -1,0 +1,178 @@
+diff --git a/verl/trainer/config/ppo_trainer.yaml b/verl/trainer/config/ppo_trainer.yaml
+index 69c6654..1694263 100644
+--- a/verl/trainer/config/ppo_trainer.yaml
++++ b/verl/trainer/config/ppo_trainer.yaml
+@@ -56,6 +56,7 @@ actor_rollout_ref:
+     loss_agg_mode: "token-mean" # / "seq-mean-token-sum" / "seq-mean-token-mean"
+     opd_loss_coef: 0.0 # OPD-style gated auxiliary distillation loss; 0 disables it. For SEED, enabling this uses teacher/OPD signals as loss instead of teacher advantage.
+     opd_gate_beta: 5.0 # sigmoid sharpness for OPD teacher-student gap gating
++    opd_gate_mode: "sigmoid" # "sigmoid" (default), "pos_adv", "pos_gap", or "pos_adv_and_gap"
+     skill_gen_loss_coef: 0.0 # SEED skill-generation reward-weighted LM loss; 0 disables it.
+     skill_gen_micro_batch_size_per_gpu: null # per-GPU micro batch size for long policy-vllm skill generation samples
+     skill_gen_micro_batch_size: 1 # deprecated alias for skill_gen_micro_batch_size_per_gpu
+@@ -276,6 +277,12 @@ algorithm:
+     skill_teacher_mode: "step_priority" # "step_priority" uses episode skills only where no step skill is active; "additive" scores both prompts and adds both advantages
+     opd_start_after_steps: null # null -> enable SEED teacher/OPD signal from the first training step; otherwise enable after this many completed steps
+     opd_stop_after_steps: null # null -> keep SEED teacher/OPD signal enabled; otherwise disable after this many completed steps
++    opd_adaptive_stop:
++      enable: False
++      min_steps: 20
++      gap_threshold: -0.05
++      patience: 5
++      entropy_ratio_threshold: 0.45
+     mode: "mean_norm" # "mean_norm" or "mean_std_norm"
+     enable_analysis: True # False skips SEED analysis and teacher signal construction while keeping the SEED estimator
+     enable_similarity: False
+diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
+index 9934efa..a39edea 100644
+--- a/verl/trainer/ppo/core_algos.py
++++ b/verl/trainer/ppo/core_algos.py
+@@ -500,6 +500,8 @@ def compute_opd_loss(
+     gate_beta: float = 5.0,
+     loss_agg_mode: str = "token-mean",
+     token_weight: torch.Tensor = None,
++    opd_gate_mode: str = "sigmoid",
++    advantages: torch.Tensor = None,
+ ):
+     """
+     Compute OPD-style confidence-gated teacher distillation loss.
+@@ -560,6 +562,13 @@ def compute_opd_loss(
+     teacher_log_prob = teacher_log_prob.detach()
+     teacher_gap = (teacher_log_prob - log_prob.detach()).detach()
+     opd_gate = torch.sigmoid(float(gate_beta) * teacher_gap).detach()
++    gate_mode = str(opd_gate_mode or "sigmoid").lower()
++    if gate_mode in ("pos_adv", "pos_adv_and_gap") and advantages is not None:
++        adv_mask = (advantages.detach() > 0).to(dtype=opd_gate.dtype)
++        opd_gate = opd_gate * adv_mask
++    if gate_mode in ("pos_gap", "pos_adv_and_gap"):
++        gap_mask = (teacher_gap > 0).to(dtype=opd_gate.dtype)
++        opd_gate = opd_gate * gap_mask
+     opd_loss_mat = opd_gate * (teacher_log_prob - log_prob)
+     if token_weight is not None:
+         opd_loss_mat = opd_loss_mat * token_weight.to(device=log_prob.device, dtype=opd_loss_mat.dtype).detach()
+diff --git a/verl/trainer/ppo/ray_trainer.py b/verl/trainer/ppo/ray_trainer.py
+index 37bce83..ab3c889 100644
+--- a/verl/trainer/ppo/ray_trainer.py
++++ b/verl/trainer/ppo/ray_trainer.py
+@@ -539,6 +539,10 @@ class RayPPOTrainer:
+         self._seed_failed_only_last_enabled_state = None
+         self._seed_analysis_last_enabled_state = None
+         self._seed_teacher_signal_executor = None
++        self._seed_adaptive_stopped = False
++        self._seed_adaptive_stop_step = None
++        self._seed_adaptive_bad_gap_streak = 0
++        self._seed_initial_entropy = None
+         self.traj_collector = traj_collector
+ 
+         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
+@@ -847,7 +851,10 @@ class RayPPOTrainer:
+ 
+         enabled = True
+         disabled_reason = None
+-        if start_after_steps is not None and self.global_steps <= start_after_steps:
++        if self._seed_adaptive_stopped:
++            enabled = False
++            disabled_reason = "adaptive_stop"
++        elif start_after_steps is not None and self.global_steps <= start_after_steps:
+             enabled = False
+             disabled_reason = "before_start"
+         elif stop_after_steps is not None and self.global_steps > stop_after_steps:
+@@ -875,13 +882,62 @@ class RayPPOTrainer:
+                 )
+             else:
+                 module_logger.info(
+-                    "SEED teacher/OPD signal is disabled at global_step=%s because opd_stop_after_steps=%s.",
++                    "SEED teacher/OPD signal is disabled at global_step=%s because %s (opd_stop_after_steps=%s).",
+                     self.global_steps,
++                    disabled_reason,
+                     stop_after_steps,
+                 )
+             self._seed_teacher_adv_last_enabled_state = enabled
+         return enabled
+ 
++    def _update_seed_adaptive_stop(self, metrics: Dict[str, float]) -> None:
++        cfg = OmegaConf.select(self.config, "algorithm.seed.opd_adaptive_stop", default=None)
++        if not cfg or not bool(OmegaConf.select(cfg, "enable", default=False)):
++            return
++        ent = metrics.get("actor/entropy_loss", None)
++        if ent is not None and self._seed_initial_entropy is None and float(ent) > 0:
++            self._seed_initial_entropy = float(ent)
++        ent_ratio = (
++            float(ent) / self._seed_initial_entropy
++            if (ent is not None and self._seed_initial_entropy)
++            else 1.0
++        )
++        metrics["seed/entropy_ratio"] = ent_ratio
++        metrics["seed/adaptive_stop_triggered"] = 1.0 if self._seed_adaptive_stopped else 0.0
++        if self._seed_adaptive_stop_step is not None:
++            metrics["seed/adaptive_stop_step"] = float(self._seed_adaptive_stop_step)
++        if self._seed_adaptive_stopped:
++            return
++        min_steps = int(OmegaConf.select(cfg, "min_steps", default=20))
++        if self.global_steps < min_steps:
++            return
++        gap_thresh = OmegaConf.select(cfg, "gap_threshold", default=-0.05)
++        patience = int(OmegaConf.select(cfg, "patience", default=5))
++        ent_ratio_thresh = OmegaConf.select(cfg, "entropy_ratio_threshold", default=0.45)
++
++        gap = metrics.get("actor/opd_teacher_gap_mean", None)
++        if gap_thresh is not None and gap is not None and float(gap) < float(gap_thresh):
++            self._seed_adaptive_bad_gap_streak += 1
++        else:
++            self._seed_adaptive_bad_gap_streak = 0
++
++        trigger_reason = None
++        if gap_thresh is not None and self._seed_adaptive_bad_gap_streak >= patience:
++            trigger_reason = f"gap<{gap_thresh} for {patience} steps (last={gap:.4f})"
++        elif ent_ratio_thresh is not None and ent_ratio < float(ent_ratio_thresh):
++            trigger_reason = f"entropy_ratio={ent_ratio:.3f}<{ent_ratio_thresh}"
++
++        if trigger_reason is not None:
++            self._seed_adaptive_stopped = True
++            self._seed_adaptive_stop_step = int(self.global_steps)
++            metrics["seed/adaptive_stop_triggered"] = 1.0
++            metrics["seed/adaptive_stop_step"] = float(self.global_steps)
++            module_logger.info(
++                "Adaptive OPD cold-start exit triggered at global_step=%s (%s). Skipping teacher analysis & OPD from next step.",
++                self.global_steps,
++                trigger_reason,
++            )
++
+     def _set_zero_seed_teacher_signals(self, batch: DataProto, metrics: Dict[str, float]) -> DataProto:
+         batch_size = len(batch)
+         batch.batch["teacher_log_prob"] = torch.zeros_like(batch.batch["responses"], dtype=torch.float32)
+@@ -3147,7 +3203,11 @@ class RayPPOTrainer:
+                         )
+                         metrics["seed/analysis_enabled"] = 1.0 if seed_analysis_enabled else 0.0
+                         metrics["seed/analysis_disabled"] = 0.0 if seed_analysis_enabled else 1.0
+-                        if seed_analysis_enabled:
++                        rsipo_enabled = bool(OmegaConf.select(self.config, "rsipo.enable", default=False))
++                        need_seed_analysis = seed_analysis_enabled and (
++                            seed_teacher_signal_enabled or seed_skill_gen_enabled or rsipo_enabled
++                        )
++                        if need_seed_analysis:
+                             seed_teacher_snapshot = self._build_seed_teacher_signal_snapshot(batch)
+                             if not seed_policy_vllm_backend:
+                                 seed_teacher_future = self._lazy_init_seed_teacher_signal_executor().submit(
+@@ -3376,6 +3436,8 @@ class RayPPOTrainer:
+                             actor_output = self.actor_rollout_wg.update_actor(batch)
+                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                         metrics.update(actor_output_metrics)
++                        if self.config.algorithm.adv_estimator == AdvantageEstimator.SEED:
++                            self._update_seed_adaptive_stop(metrics)
+                         if hasattr(self, "after_actor_update"):
+                             self.after_actor_update(metrics)
+ 
+diff --git a/verl/workers/actor/dp_actor.py b/verl/workers/actor/dp_actor.py
+index d231e2a..8839fc6 100644
+--- a/verl/workers/actor/dp_actor.py
++++ b/verl/workers/actor/dp_actor.py
+@@ -995,6 +995,8 @@ class DataParallelPPOActor(BasePPOActor):
+                                 gate_beta=self.config.get("opd_gate_beta", 5.0),
+                                 loss_agg_mode=loss_agg_mode,
+                                 token_weight=data["rsipo_trust"].unsqueeze(-1) if use_rsipo_trust else None,
++                                opd_gate_mode=self.config.get("opd_gate_mode", "sigmoid"),
++                                advantages=advantages,
+                             )
+                             policy_loss = policy_loss + opd_loss_coef * opd_loss
+ 
