@@ -98,10 +98,10 @@ tmux new -d -s retriever "
   bash $WORK_ROOT/RSIPO/scripts/rsipo/start_retriever.sh
 "
 
-# 等待约 1-2 分钟加载完索引后，验证返回 200 即可开训：
+# 等待约 1-2 分钟加载完索引后，验证返回包含 result 即可开训：
 curl -s -X POST http://127.0.0.1:8000/retrieve \
   -H 'Content-Type: application/json' \
-  -d '{"queries":["Who wrote Hamlet?"],"topk":3}' | head -c 300
+  -d '{"query":"Who wrote Hamlet?","topk":3}' | head -c 300
 ```
 
 ---

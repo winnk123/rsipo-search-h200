@@ -263,11 +263,12 @@ else
   export TRAIN_DATA="${RSIPO_SEARCH_TRAIN_DATA:-$SEARCH_DATA/train/qwen2.5-3b/train.parquet}"
   export VAL_DATA="$SEARCH_DATA/searchR1_processed_direct/test.parquet"
   export SEARCH_URL="${SEARCH_URL:-http://127.0.0.1:8000/retrieve}"
-  if ! curl -sf -X POST "$SEARCH_URL" -H "Content-Type: application/json" -d '{"queries":["test"],"topk":1}' >/dev/null 2>&1; then
+  if ! curl -sf -X POST "$SEARCH_URL" -H "Content-Type: application/json" -d '{"query":"test","topk":1}' | grep -q '"result"'; then
     echo "ERROR: Local retriever not reachable at $SEARCH_URL" >&2
     echo "Start it first: bash $RSIPO_CODE/scripts/rsipo/start_retriever.sh" >&2
     exit 4
   fi
+  EXTRA_ARGS+=("actor_rollout_ref.actor.optim.lr_warmup_steps=15")
 fi
 
 START_TS=$(date +%s)
