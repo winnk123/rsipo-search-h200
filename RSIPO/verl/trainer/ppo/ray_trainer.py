@@ -2972,6 +2972,27 @@ class RayPPOTrainer:
             module_logger.info("SEED skipped episode-skill teacher log-probs because all OPD-scored steps have step skills.")
         return batch
 
+    def _prepare_gt_jsd_signals(self, batch: DataProto, metrics: Dict[str, float]) -> DataProto:
+        """Prepare GT-conditioned teacher prompts and turn masks for Top-K union symmetric JSD."""
+        from rsipo.gt_jsd import prepare_gt_jsd_batch
+
+        actor_cfg = self.config.actor_rollout_ref.actor
+        batch, gt_jsd_metrics = prepare_gt_jsd_batch(
+            batch=batch,
+            tokenizer=self.tokenizer,
+            traj_collector=self.traj_collector,
+            append_response_position_ids_fn=self._append_response_position_ids,
+            global_step=int(self.global_steps),
+            turn_scope=str(actor_cfg.get("gt_jsd_turn_scope", "all") or "all"),
+            failed_only=bool(actor_cfg.get("gt_jsd_failed_only", True)),
+            zero_pass_only=bool(actor_cfg.get("gt_jsd_zero_pass_only", False)),
+            doc_hit_only=bool(actor_cfg.get("gt_jsd_doc_hit_only", False)),
+            failure_threshold=float(actor_cfg.get("gt_jsd_failure_threshold", 1.0)),
+            warmup_steps=int(actor_cfg.get("gt_jsd_warmup_steps", 10)),
+        )
+        metrics.update(gt_jsd_metrics)
+        return batch
+
     def _save_checkpoint(self):
         # path: given_path + `/global_step_{global_steps}` + `/actor`
         local_global_step_folder = os.path.join(self.config.trainer.default_local_dir, f"global_step_{self.global_steps}")
@@ -3426,6 +3447,11 @@ class RayPPOTrainer:
                     if hasattr(self, "before_actor_update"):
                         with _timer("rsipo", timing_raw):
                             batch = self.before_actor_update(batch, metrics)
+
+                    gt_jsd_coef = float(self.config.actor_rollout_ref.actor.get("gt_jsd_coef", 0.0) or 0.0)
+                    if gt_jsd_coef > 0.0:
+                        with _timer("gt_jsd_prep", timing_raw):
+                            batch = self._prepare_gt_jsd_signals(batch=batch, metrics=metrics)
 
                     # implement critic warmup
                     if self.config.trainer.critic_warmup <= self.global_steps:

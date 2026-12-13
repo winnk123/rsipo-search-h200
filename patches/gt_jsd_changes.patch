@@ -1,0 +1,1000 @@
+diff --git a/RSIPO/agent_system/multi_turn_rollout/rollout_loop.py b/RSIPO/agent_system/multi_turn_rollout/rollout_loop.py
+index 6ba243b..6de3e65 100644
+--- a/RSIPO/agent_system/multi_turn_rollout/rollout_loop.py
++++ b/RSIPO/agent_system/multi_turn_rollout/rollout_loop.py
+@@ -721,7 +721,20 @@ class TrajectoryCollector:
+         global_step = (gen_batch.meta_info or {}).get("global_step")
+ 
+         # Initial observations from the environment
+-        obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs', None))
++        env_kwargs = gen_batch.non_tensor_batch.pop('env_kwargs', None)
++        obs, infos = envs.reset(kwargs=env_kwargs)
++
++        gt_batch = None
++        if env_kwargs is not None:
++            from rsipo.gt_jsd import serialize_ground_truth
++
++            gt_items = [
++                serialize_ground_truth(kw.get("ground_truth")) if isinstance(kw, dict) and "ground_truth" in kw else ""
++                for kw in env_kwargs
++            ]
++            if any(item and item != "[]" for item in gt_items):
++                gt_batch = np.empty(batch_size, dtype=object)
++                gt_batch[:] = gt_items
+ 
+         lenght_obs = len(obs['text']) if obs['text'] is not None else len(obs['image'])
+         assert len(gen_batch.batch) == lenght_obs, f"gen_batch size {len(gen_batch.batch)} does not match obs size {lenght_obs}"
+@@ -793,6 +806,8 @@ class TrajectoryCollector:
+ 
+             batch.non_tensor_batch['uid'] = uid_batch
+             batch.non_tensor_batch['traj_uid'] = traj_uid
++            if gt_batch is not None:
++                batch.non_tensor_batch['ground_truth'] = gt_batch
+             step_nums = np.full(batch_size, _step, dtype=np.int64)
+             batch.non_tensor_batch['sample_id'] = sample_ids
+             batch.non_tensor_batch['rollout_id'] = rollout_ids
+diff --git a/RSIPO/rsipo/gt_jsd.py b/RSIPO/rsipo/gt_jsd.py
+new file mode 100644
+index 0000000..dd2f300
+--- /dev/null
++++ b/RSIPO/rsipo/gt_jsd.py
+@@ -0,0 +1,376 @@
++"""GT-conditioned Top-K union symmetric JSD self-distillation helpers.
++
++Implements the minimal controlled comparison on top of pure GRPO:
++- Arm 2 (`gt_jsd_turn_scope="all"`): Ungated GT-JSD on all active turns of failed trajectories.
++- Arm 3 (`gt_jsd_turn_scope="answer_only"`): GT-JSD restricted strictly to the answer/decision
++  turn of failed trajectories, leaving all `<search>` exploration turns untouched.
++
++Optional ablation flags (default False):
++- `gt_jsd_doc_hit_only`: restrict supervision to turns where a normalized gold answer already
++  appears inside the retrieved `<information>...</information>` blocks.
++- `gt_jsd_zero_pass_only`: restrict supervision to 0/G all-fail prompt groups.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++import string
++from collections import defaultdict
++from copy import deepcopy
++from typing import Any, Dict, List, Optional, Sequence, Tuple
++
++import numpy as np
++import torch
++
++_RE_SEARCH_BLOCK = re.compile(r"<search>(.*?)</search>", re.IGNORECASE | re.DOTALL)
++_RE_ANSWER_BLOCK = re.compile(r"<answer>(.*?)</answer>", re.IGNORECASE | re.DOTALL)
++_RE_INFO_BLOCK = re.compile(r"<information>(.*?)</information>", re.IGNORECASE | re.DOTALL)
++_TURN_ANCHOR = "Now it's your turn to respond for the current step."
++_PUNCT_SET = set(string.punctuation)
++
++
++def normalize_qa_text(text: str) -> str:
++    """Match Search-R1 / SkyRL-Gym QA normalization for Doc-HIT checks."""
++    text = str(text or "").lower()
++    text = "".join(ch for ch in text if ch not in _PUNCT_SET)
++    text = re.sub(r"\b(a|an|the)\b", " ", text)
++    return " ".join(text.split())
++
++
++def extract_gold_answers(ground_truth: Any) -> List[str]:
++    """Extract a deduplicated list of non-empty gold answer strings from any GT container."""
++    if ground_truth is None:
++        return []
++
++    if isinstance(ground_truth, str):
++        stripped = ground_truth.strip()
++        if not stripped:
++            return []
++        if stripped.startswith("[") or stripped.startswith("{"):
++            try:
++                parsed = json.loads(stripped)
++                if parsed is not ground_truth:
++                    return extract_gold_answers(parsed)
++            except Exception:
++                pass
++        return [stripped]
++
++    if isinstance(ground_truth, dict):
++        for key in ("target", "targets", "answers", "answer", "golden_answers"):
++            if key in ground_truth and ground_truth[key] is not None:
++                return extract_gold_answers(ground_truth[key])
++        return []
++
++    if isinstance(ground_truth, np.ndarray):
++        return extract_gold_answers(ground_truth.tolist())
++
++    if isinstance(ground_truth, (list, tuple, set)):
++        out: List[str] = []
++        seen = set()
++        for item in ground_truth:
++            for ans in extract_gold_answers(item):
++                if ans not in seen:
++                    seen.add(ans)
++                    out.append(ans)
++        return out
++
++    val = str(ground_truth).strip()
++    return [val] if val else []
++
++
++def serialize_ground_truth(ground_truth: Any) -> str:
++    """Serialize ground truth into a 1D-array-safe JSON string of gold answers."""
++    return json.dumps(extract_gold_answers(ground_truth), ensure_ascii=False)
++
++
++def _trim_after_first_action_tag(action: str) -> str:
++    if "</search>" in action:
++        return action.split("</search>", 1)[0] + "</search>"
++    if "</answer>" in action:
++        return action.split("</answer>", 1)[0] + "</answer>"
++    return action
++
++
++def classify_search_turn(response_text: str) -> str:
++    """Classify a Search-QA step response consistently with `search_projection`."""
++    trimmed = _trim_after_first_action_tag(str(response_text or ""))
++    if _RE_SEARCH_BLOCK.search(trimmed):
++        return "search"
++    if _RE_ANSWER_BLOCK.search(trimmed):
++        return "answer"
++    return "invalid"
++
++
++def is_doc_hit(obs_text: str, gold_answers: Sequence[str]) -> bool:
++    """Return True iff any normalized gold answer appears in retrieved `<information>` blocks."""
++    if not obs_text or not gold_answers:
++        return False
++    info_blocks = _RE_INFO_BLOCK.findall(str(obs_text))
++    if not info_blocks:
++        return False
++    norm_docs = normalize_qa_text(" ".join(info_blocks))
++    if not norm_docs:
++        return False
++    padded_docs = f" {norm_docs} "
++    for gold in gold_answers:
++        norm_gold = normalize_qa_text(gold)
++        if norm_gold and f" {norm_gold} " in padded_docs:
++            return True
++    return False
++
++
++def build_gt_teacher_obs_text(obs_text: str, gold_answers: Sequence[str]) -> str:
++    """Inject the privileged ground-truth answer into the Search-QA user prompt."""
++    gold_primary = str(gold_answers[0]).strip() if gold_answers else ""
++    if not gold_primary:
++        return str(obs_text or "")
++
++    gt_block = (
++        "Privileged Reference (training only):\n"
++        f"The ground-truth answer to this question is: {gold_primary}.\n"
++        "Use this information to guide your reasoning and response."
++    )
++    text = str(obs_text or "")
++    if _TURN_ANCHOR in text:
++        before, after = text.split(_TURN_ANCHOR, 1)
++        before = before.rstrip()
++        return f"{before}\n\n{gt_block}\n\n{_TURN_ANCHOR}{after}"
++    return f"{text.rstrip()}\n\n{gt_block}\n"
++
++
++def _compute_group_pass_stats(
++    uids: Sequence[Any],
++    traj_uids: Sequence[Any],
++    episode_rewards: Sequence[Any],
++    failure_threshold: float,
++) -> Tuple[Dict[Any, float], float, float]:
++    """Compute per-prompt-group pass rate, 0/G ratio, and G/G ratio."""
++    traj_to_uid: Dict[Any, Any] = {}
++    traj_to_pass: Dict[Any, bool] = {}
++    for uid, t_uid, rew in zip(uids, traj_uids, episode_rewards):
++        if t_uid not in traj_to_pass:
++            traj_to_uid[t_uid] = uid
++            traj_to_pass[t_uid] = float(rew) >= failure_threshold
++
++    group_outcomes: Dict[Any, List[bool]] = defaultdict(list)
++    for t_uid, passed in traj_to_pass.items():
++        group_outcomes[traj_to_uid[t_uid]].append(passed)
++
++    group_pass_rate: Dict[Any, float] = {}
++    zero_pass = 0
++    all_pass = 0
++    for uid, outcomes in group_outcomes.items():
++        rate = float(sum(1 for x in outcomes if x)) / max(len(outcomes), 1)
++        group_pass_rate[uid] = rate
++        if rate <= 0.0:
++            zero_pass += 1
++        elif rate >= 1.0:
++            all_pass += 1
++
++    num_groups = max(len(group_outcomes), 1)
++    return group_pass_rate, float(zero_pass) / num_groups, float(all_pass) / num_groups
++
++
++def prepare_gt_jsd_batch(
++    *,
++    batch: Any,
++    tokenizer: Any,
++    traj_collector: Any,
++    append_response_position_ids_fn: Any,
++    global_step: int,
++    turn_scope: str = "all",
++    failed_only: bool = True,
++    zero_pass_only: bool = False,
++    doc_hit_only: bool = False,
++    failure_threshold: float = 1.0,
++    warmup_steps: int = 10,
++) -> Tuple[Any, Dict[str, float]]:
++    """Attach GT-conditioned teacher inputs and `gt_jsd_step_mask` to `batch`.
++
++    Only rows with `gt_jsd_step_mask == True` are re-tokenized with the GT-augmented prompt.
++    Inactive rows copy the student tensors so every row stays shape- and mask-valid for FSDP.
++    """
++    turn_scope = str(turn_scope or "all").strip().lower()
++    if turn_scope not in ("all", "answer_only"):
++        raise ValueError(f"Unsupported gt_jsd_turn_scope={turn_scope!r}; expected 'all' or 'answer_only'.")
++
++    batch_size = len(batch.batch["responses"])
++    device = batch.batch["responses"].device
++    step_mask = torch.zeros(batch_size, dtype=torch.bool, device=device)
++
++    metrics: Dict[str, float] = {
++        "gt_jsd/enabled": 0.0,
++        "gt_jsd/warmup_active": 1.0 if global_step <= int(warmup_steps) else 0.0,
++        "gt_jsd/active_step_ratio": 0.0,
++        "gt_jsd/active_traj_ratio": 0.0,
++        "gt_jsd/failed_traj_ratio": 0.0,
++        "gt_jsd/zero_pass_group_ratio": 0.0,
++        "gt_jsd/all_pass_group_ratio": 0.0,
++        "gt_jsd/doc_hit_failed_ratio": 0.0,
++        "gt_jsd/active_doc_hit_ratio": 0.0,
++        "gt_jsd/active_search_turn_ratio": 0.0,
++        "gt_jsd/active_answer_turn_ratio": 0.0,
++        "gt_jsd/mean_search_turns": 0.0,
++        "gt_jsd/missing_gt_ratio": 0.0,
++    }
++
++    non_tensors = batch.non_tensor_batch
++    obs_texts = non_tensors.get("obs_text_base", non_tensors.get("obs_text"))
++    ground_truths = non_tensors.get("ground_truth")
++    episode_rewards = non_tensors.get("episode_rewards")
++    traj_uids = non_tensors.get("traj_uid")
++    uids = non_tensors.get("uid")
++    data_sources = non_tensors.get("data_source")
++
++    if obs_texts is None or traj_uids is None or episode_rewards is None:
++        batch.batch["gt_jsd_step_mask"] = step_mask
++        return batch, metrics
++
++    # Always compute clean trajectory diagnostics (even during warmup!) so curves are continuous.
++    decoded_responses = tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
++    turn_types = [classify_search_turn(resp) for resp in decoded_responses]
++
++    traj_search_counts: Dict[Any, int] = defaultdict(int)
++    traj_failed: Dict[Any, bool] = {}
++    traj_doc_hit: Dict[Any, bool] = defaultdict(bool)
++    parsed_golds: List[List[str]] = []
++    missing_gt_count = 0
++
++    for i in range(batch_size):
++        t_uid = traj_uids[i]
++        rew = float(episode_rewards[i])
++        traj_failed[t_uid] = rew < float(failure_threshold)
++        if turn_types[i] == "search":
++            traj_search_counts[t_uid] += 1
++        elif t_uid not in traj_search_counts:
++            traj_search_counts[t_uid] = 0
++
++        gt_raw = ground_truths[i] if ground_truths is not None else None
++        golds = extract_gold_answers(gt_raw)
++        parsed_golds.append(golds)
++        if not golds:
++            missing_gt_count += 1
++        if is_doc_hit(obs_texts[i], golds):
++            traj_doc_hit[t_uid] = True
++
++    num_trajs = max(len(traj_failed), 1)
++    num_failed_trajs = sum(1 for v in traj_failed.values() if v)
++    num_failed_doc_hit = sum(1 for t_uid, is_fail in traj_failed.items() if is_fail and traj_doc_hit.get(t_uid, False))
++
++    metrics["gt_jsd/failed_traj_ratio"] = float(num_failed_trajs) / num_trajs
++    metrics["gt_jsd/mean_search_turns"] = float(sum(traj_search_counts.values())) / num_trajs
++    metrics["gt_jsd/doc_hit_failed_ratio"] = (
++        float(num_failed_doc_hit) / num_failed_trajs if num_failed_trajs > 0 else 0.0
++    )
++    metrics["gt_jsd/missing_gt_ratio"] = float(missing_gt_count) / max(batch_size, 1)
++
++    group_pass_rate: Dict[Any, float] = {}
++    if uids is not None:
++        group_pass_rate, zero_pass_ratio, all_pass_ratio = _compute_group_pass_stats(
++            uids=uids,
++            traj_uids=traj_uids,
++            episode_rewards=episode_rewards,
++            failure_threshold=float(failure_threshold),
++        )
++        metrics["gt_jsd/zero_pass_group_ratio"] = zero_pass_ratio
++        metrics["gt_jsd/all_pass_group_ratio"] = all_pass_ratio
++
++    # Warmup gate: skip teacher construction completely during warmup steps.
++    if global_step <= int(warmup_steps) or ground_truths is None:
++        batch.batch["gt_jsd_step_mask"] = step_mask
++        return batch, metrics
++
++    metrics["gt_jsd/enabled"] = 1.0
++
++    active_indices: List[int] = []
++    active_obs_texts: List[str] = []
++    active_data_sources: List[Any] = []
++    active_trajs = set()
++    active_search_count = 0
++    active_answer_count = 0
++    active_doc_hit_count = 0
++
++    for i in range(batch_size):
++        golds = parsed_golds[i]
++        if not golds:
++            continue
++        is_fail = float(episode_rewards[i]) < float(failure_threshold)
++        if failed_only and not is_fail:
++            continue
++        if zero_pass_only and uids is not None:
++            if group_pass_rate.get(uids[i], 1.0) > 0.0:
++                continue
++        ttype = turn_types[i]
++        if turn_scope == "answer_only" and ttype != "answer":
++            continue
++        hit_now = is_doc_hit(obs_texts[i], golds)
++        if doc_hit_only and not hit_now:
++            continue
++
++        active_indices.append(i)
++        active_obs_texts.append(build_gt_teacher_obs_text(obs_texts[i], golds))
++        active_data_sources.append(data_sources[i] if data_sources is not None else "search")
++        active_trajs.add(traj_uids[i])
++        if ttype == "search":
++            active_search_count += 1
++        elif ttype == "answer":
++            active_answer_count += 1
++        if hit_now:
++            active_doc_hit_count += 1
++
++    if not active_indices:
++        batch.batch["gt_jsd_step_mask"] = step_mask
++        return batch, metrics
++
++    idx_tensor = torch.as_tensor(active_indices, dtype=torch.long, device=device)
++    step_mask[idx_tensor] = True
++
++    teacher_meta_info = deepcopy(batch.meta_info)
++    teacher_meta_info.pop("seed_skill_gen_samples", None)
++
++    teacher_prompt_batch = traj_collector.build_prompt_batch(
++        obs_contents=active_obs_texts,
++        data_sources=active_data_sources,
++        meta_info=teacher_meta_info,
++        max_prompt_length=int(batch.batch["prompts"].size(-1)) if "prompts" in batch.batch.keys() else None,
++        images=None,
++    )
++
++    responses_active = batch.batch["responses"].index_select(0, idx_tensor)
++    response_len = responses_active.size(-1)
++    # Use the student's response attention mask so teacher attention mask aligns token-for-token.
++    resp_attn_active = batch.batch["attention_mask"].index_select(0, idx_tensor)[:, -response_len:]
++
++    t_prompt_ids = teacher_prompt_batch.batch["input_ids"].to(device=device)
++    t_prompt_attn = teacher_prompt_batch.batch["attention_mask"].to(device=device)
++    t_prompt_pos = teacher_prompt_batch.batch["position_ids"].to(device=device)
++
++    teacher_input_ids_active = torch.cat([t_prompt_ids, responses_active], dim=-1)
++    teacher_attn_active = torch.cat(
++        [t_prompt_attn, resp_attn_active.to(dtype=t_prompt_attn.dtype)],
++        dim=-1,
++    )
++    teacher_pos_active = append_response_position_ids_fn(t_prompt_pos, response_len)
++
++    # Clone student tensors for inactive rows so every row has valid shape/masks for FSDP sync.
++    full_teacher_input_ids = batch.batch["input_ids"].clone()
++    full_teacher_attn = batch.batch["attention_mask"].clone()
++    full_teacher_pos = batch.batch["position_ids"].clone()
++
++    full_teacher_input_ids[idx_tensor] = teacher_input_ids_active.to(dtype=full_teacher_input_ids.dtype)
++    full_teacher_attn[idx_tensor] = teacher_attn_active.to(dtype=full_teacher_attn.dtype)
++    full_teacher_pos[idx_tensor] = teacher_pos_active.to(dtype=full_teacher_pos.dtype)
++
++    batch.batch["gt_jsd_step_mask"] = step_mask
++    batch.batch["gt_teacher_input_ids"] = full_teacher_input_ids
++    batch.batch["gt_teacher_attention_mask"] = full_teacher_attn
++    batch.batch["gt_teacher_position_ids"] = full_teacher_pos
++
++    num_active = len(active_indices)
++    metrics["gt_jsd/active_step_ratio"] = float(num_active) / max(batch_size, 1)
++    metrics["gt_jsd/active_traj_ratio"] = float(len(active_trajs)) / num_trajs
++    metrics["gt_jsd/active_search_turn_ratio"] = float(active_search_count) / num_active
++    metrics["gt_jsd/active_answer_turn_ratio"] = float(active_answer_count) / num_active
++    metrics["gt_jsd/active_doc_hit_ratio"] = float(active_doc_hit_count) / num_active
++    return batch, metrics
+diff --git a/RSIPO/verl/trainer/config/ppo_trainer.yaml b/RSIPO/verl/trainer/config/ppo_trainer.yaml
+index 1694263..ab7c936 100644
+--- a/RSIPO/verl/trainer/config/ppo_trainer.yaml
++++ b/RSIPO/verl/trainer/config/ppo_trainer.yaml
+@@ -57,6 +57,15 @@ actor_rollout_ref:
+     opd_loss_coef: 0.0 # OPD-style gated auxiliary distillation loss; 0 disables it. For SEED, enabling this uses teacher/OPD signals as loss instead of teacher advantage.
+     opd_gate_beta: 5.0 # sigmoid sharpness for OPD teacher-student gap gating
+     opd_gate_mode: "sigmoid" # "sigmoid" (default), "pos_adv", "pos_gap", or "pos_adv_and_gap"
++    gt_jsd_coef: 0.0 # GT-conditioned Top-K union symmetric JSD distillation loss; 0 disables it.
++    gt_jsd_topk: 50 # Top-K vocabulary truncation per distribution for symmetric JSD union support
++    gt_jsd_turn_scope: "all" # "all" (Arm 2: all turns of failed trajs) or "answer_only" (Arm 3: answer turn only)
++    gt_jsd_failed_only: True # Restrict GT-JSD to failed trajectories (episode_rewards < gt_jsd_failure_threshold)
++    gt_jsd_zero_pass_only: False # Optional: further restrict GT-JSD to 0/G all-fail prompt groups
++    gt_jsd_doc_hit_only: False # Optional: further restrict GT-JSD to turns where gold appears in <information>
++    gt_jsd_failure_threshold: 1.0 # Trajectory reward threshold below which a trajectory counts as failed
++    gt_jsd_warmup_steps: 10 # Hold GT-JSD disabled for global_steps <= gt_jsd_warmup_steps
++    gt_jsd_loss_norm: "active_tokens" # "active_tokens" (SD-Search Eq. 6) or "response_tokens"
+     skill_gen_loss_coef: 0.0 # SEED skill-generation reward-weighted LM loss; 0 disables it.
+     skill_gen_micro_batch_size_per_gpu: null # per-GPU micro batch size for long policy-vllm skill generation samples
+     skill_gen_micro_batch_size: 1 # deprecated alias for skill_gen_micro_batch_size_per_gpu
+diff --git a/RSIPO/verl/trainer/ppo/core_algos.py b/RSIPO/verl/trainer/ppo/core_algos.py
+index a39edea..6365a44 100644
+--- a/RSIPO/verl/trainer/ppo/core_algos.py
++++ b/RSIPO/verl/trainer/ppo/core_algos.py
+@@ -19,6 +19,7 @@ implement PPO
+ """
+ 
+ from collections import defaultdict
++import math
+ 
+ import numpy as np
+ import torch
+@@ -591,6 +592,85 @@ def compute_opd_loss(
+     )
+ 
+ 
++def compute_top_k_union_jsd(
++    student_logits: torch.Tensor,
++    teacher_logits: torch.Tensor,
++    topk: int = 50,
++):
++    """Compute exact per-token Top-K union symmetric Jensen-Shannon divergence.
++
++    Restricts both distributions to the deduplicated union of the student's and
++    teacher's top-K vocabulary tokens, renormalizes both onto that support, and
++    computes:
++        JSD(P || Q) = 0.5 * KL(P || M) + 0.5 * KL(Q || M),  M = 0.5 * (P + Q)
++    where teacher logits are strictly stop-grad (`detach()`).
++
++    Uses `logaddexp(log_p, log_q) - log(2)` for `log(M)` so the objective and its
++    gradients remain finite and exact even when P and Q are completely disjoint.
++
++    Args:
++        student_logits: Tensor of shape (N, V), temperature-scaled student logits (requires grad).
++        teacher_logits: Tensor of shape (N, V), temperature-scaled teacher logits (detached).
++        topk: Number of top tokens from each distribution (default 50).
++
++    Returns:
++        jsd: Tensor of shape (N,), values in [0, log(2)].
++        teacher_entropy: Detached tensor of shape (N,), entropy of renormalized teacher over union.
++        student_entropy: Detached tensor of shape (N,), entropy of renormalized student over union.
++    """
++    if student_logits.ndim != 2 or teacher_logits.ndim != 2:
++        raise ValueError(
++            f"Expected 2D (N, V) logits, got student={tuple(student_logits.shape)}, teacher={tuple(teacher_logits.shape)}"
++        )
++    if student_logits.shape != teacher_logits.shape:
++        raise ValueError(
++            f"student_logits shape {tuple(student_logits.shape)} != teacher_logits shape {tuple(teacher_logits.shape)}"
++        )
++
++    num_tokens, vocab_size = student_logits.shape
++    if num_tokens == 0:
++        empty = student_logits.new_empty((0,), dtype=torch.float32)
++        return empty, empty.detach(), empty.detach()
++
++    k = min(max(int(topk), 1), vocab_size)
++    tch_detached = teacher_logits.detach()
++
++    _, stu_topk_ids = torch.topk(student_logits.detach(), k=k, dim=-1)
++    _, tch_topk_ids = torch.topk(tch_detached, k=k, dim=-1)
++
++    # Deduplicate teacher top-K entries already present in student top-K.
++    is_dup = (tch_topk_ids.unsqueeze(-1) == stu_topk_ids.unsqueeze(-2)).any(dim=-1)
++    union_ids = torch.cat([stu_topk_ids, tch_topk_ids], dim=-1)  # (N, 2k)
++    valid_union = torch.cat(
++        [torch.ones_like(stu_topk_ids, dtype=torch.bool), ~is_dup],
++        dim=-1,
++    )
++
++    stu_u = torch.gather(student_logits, dim=-1, index=union_ids).float()
++    tch_u = torch.gather(tch_detached, dim=-1, index=union_ids).float()
++
++    neg_fill = stu_u.new_full((), -1e9)
++    zeros = torch.zeros_like(stu_u)
++
++    log_p = torch.log_softmax(torch.where(valid_union, tch_u, neg_fill), dim=-1)
++    log_q = torch.log_softmax(torch.where(valid_union, stu_u, neg_fill), dim=-1)
++
++    p = torch.where(valid_union, torch.exp(log_p), zeros)
++    q = torch.where(valid_union, torch.exp(log_q), zeros)
++
++    log_m = torch.logaddexp(log_p, log_q) - math.log(2.0)
++
++    kl_p_m = torch.where(valid_union, p * (log_p - log_m), zeros).sum(dim=-1)
++    kl_q_m = torch.where(valid_union, q * (log_q - log_m), zeros).sum(dim=-1)
++    jsd = torch.clamp(0.5 * (kl_p_m + kl_q_m), min=0.0)
++
++    with torch.no_grad():
++        teacher_entropy = -torch.where(valid_union, p * log_p, zeros).sum(dim=-1)
++        student_entropy = -torch.where(valid_union, q * log_q, zeros).sum(dim=-1)
++
++    return jsd, teacher_entropy, student_entropy
++
++
+ def compute_policy_loss_gspo(
+     old_log_prob: torch.Tensor,
+     log_prob: torch.Tensor,
+diff --git a/RSIPO/verl/trainer/ppo/ray_trainer.py b/RSIPO/verl/trainer/ppo/ray_trainer.py
+index ab3c889..120af68 100644
+--- a/RSIPO/verl/trainer/ppo/ray_trainer.py
++++ b/RSIPO/verl/trainer/ppo/ray_trainer.py
+@@ -2972,6 +2972,27 @@ class RayPPOTrainer:
+             module_logger.info("SEED skipped episode-skill teacher log-probs because all OPD-scored steps have step skills.")
+         return batch
+ 
++    def _prepare_gt_jsd_signals(self, batch: DataProto, metrics: Dict[str, float]) -> DataProto:
++        """Prepare GT-conditioned teacher prompts and turn masks for Top-K union symmetric JSD."""
++        from rsipo.gt_jsd import prepare_gt_jsd_batch
++
++        actor_cfg = self.config.actor_rollout_ref.actor
++        batch, gt_jsd_metrics = prepare_gt_jsd_batch(
++            batch=batch,
++            tokenizer=self.tokenizer,
++            traj_collector=self.traj_collector,
++            append_response_position_ids_fn=self._append_response_position_ids,
++            global_step=int(self.global_steps),
++            turn_scope=str(actor_cfg.get("gt_jsd_turn_scope", "all") or "all"),
++            failed_only=bool(actor_cfg.get("gt_jsd_failed_only", True)),
++            zero_pass_only=bool(actor_cfg.get("gt_jsd_zero_pass_only", False)),
++            doc_hit_only=bool(actor_cfg.get("gt_jsd_doc_hit_only", False)),
++            failure_threshold=float(actor_cfg.get("gt_jsd_failure_threshold", 1.0)),
++            warmup_steps=int(actor_cfg.get("gt_jsd_warmup_steps", 10)),
++        )
++        metrics.update(gt_jsd_metrics)
++        return batch
++
+     def _save_checkpoint(self):
+         # path: given_path + `/global_step_{global_steps}` + `/actor`
+         local_global_step_folder = os.path.join(self.config.trainer.default_local_dir, f"global_step_{self.global_steps}")
+@@ -3427,6 +3448,11 @@ class RayPPOTrainer:
+                         with _timer("rsipo", timing_raw):
+                             batch = self.before_actor_update(batch, metrics)
+ 
++                    gt_jsd_coef = float(self.config.actor_rollout_ref.actor.get("gt_jsd_coef", 0.0) or 0.0)
++                    if gt_jsd_coef > 0.0:
++                        with _timer("gt_jsd_prep", timing_raw):
++                            batch = self._prepare_gt_jsd_signals(batch=batch, metrics=metrics)
++
+                     # implement critic warmup
+                     if self.config.trainer.critic_warmup <= self.global_steps:
+                         # update actor
+diff --git a/RSIPO/verl/workers/actor/dp_actor.py b/RSIPO/verl/workers/actor/dp_actor.py
+index 8839fc6..bd85023 100644
+--- a/RSIPO/verl/workers/actor/dp_actor.py
++++ b/RSIPO/verl/workers/actor/dp_actor.py
+@@ -35,7 +35,14 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+ 
+ import verl.utils.torch_functional as verl_F
+ from verl import DataProto
+-from verl.trainer.ppo.core_algos import agg_loss, compute_policy_loss, compute_policy_loss_gspo, compute_opd_loss, kl_penalty
++from verl.trainer.ppo.core_algos import (
++    agg_loss,
++    compute_opd_loss,
++    compute_policy_loss,
++    compute_policy_loss_gspo,
++    compute_top_k_union_jsd,
++    kl_penalty,
++)
+ from verl.trainer.ppo.env_aux_loss_utils import (
+     create_inverse_dynamics_messages,
+     create_search_inverse_dynamics_messages,
+@@ -589,6 +596,198 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+             return entropy, log_probs
+ 
++    def _forward_micro_batch_for_gt_jsd(
++        self,
++        micro_batch,
++        temperature: float,
++        calculate_entropy: bool,
++        stu_row_idx: torch.Tensor,
++        active_pos_idx: torch.Tensor,
++    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++        """Forward student micro-batch and extract temperature-scaled logits only at active GT-JSD tokens."""
++        if self.use_fused_kernels:
++            raise RuntimeError("GT-JSD requires actor_rollout_ref.model.use_fused_kernels=False so logits are available.")
++        if self.use_ulysses_sp:
++            raise RuntimeError("GT-JSD does not currently support ulysses_sequence_parallel_size > 1.")
++
++        response_length = micro_batch["responses"].size(-1)
++        multi_modal_inputs = {}
++        if "multi_modal_inputs" in micro_batch:
++            for key in micro_batch["multi_modal_inputs"][0].keys():
++                multi_modal_inputs[key] = torch.cat([inputs[key] for inputs in micro_batch["multi_modal_inputs"]], dim=0)
++
++        with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
++            input_ids = micro_batch["input_ids"]
++            batch_size, seqlen = input_ids.shape
++            attention_mask = micro_batch["attention_mask"]
++            position_ids = micro_batch["position_ids"]
++            entropy = None
++            if position_ids.dim() == 3:
++                position_ids = position_ids.transpose(0, 1)
++
++            if self.use_remove_padding:
++                input_ids_rmpad, indices, *_ = unpad_input(input_ids.unsqueeze(-1), attention_mask)
++                input_ids_rmpad = input_ids_rmpad.transpose(0, 1)
++                if position_ids.dim() == 3:
++                    position_ids_rmpad = (
++                        index_first_axis(rearrange(position_ids, "c b s ... -> (b s) c ..."), indices)
++                        .transpose(0, 1)
++                        .unsqueeze(1)
++                    )
++                else:
++                    position_ids_rmpad = index_first_axis(
++                        rearrange(position_ids.unsqueeze(-1), "b s ... -> (b s) ..."), indices
++                    ).transpose(0, 1)
++                input_ids_rmpad_rolled = torch.roll(input_ids_rmpad, shifts=-1, dims=1).squeeze(0)
++
++                output = self.actor_module(
++                    input_ids=input_ids_rmpad,
++                    attention_mask=None,
++                    position_ids=position_ids_rmpad,
++                    **multi_modal_inputs,
++                    use_cache=False,
++                )
++                logits_rmpad = output.logits.squeeze(0) / temperature
++
++                # Keep inplace_backward=False because stu_active_logits also consumes logits_rmpad.
++                log_probs = logprobs_from_logits(
++                    logits=logits_rmpad,
++                    labels=input_ids_rmpad_rolled,
++                    inplace_backward=False,
++                )
++                if calculate_entropy:
++                    entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
++                    full_entropy = pad_input(
++                        hidden_states=entropy_rmpad.unsqueeze(-1),
++                        indices=indices,
++                        batch=batch_size,
++                        seqlen=seqlen,
++                    )
++                    entropy = full_entropy.squeeze(-1)[:, -response_length - 1 : -1]
++
++                full_log_probs = pad_input(
++                    hidden_states=log_probs.unsqueeze(-1),
++                    indices=indices,
++                    batch=batch_size,
++                    seqlen=seqlen,
++                )
++                log_probs = full_log_probs.squeeze(-1)[:, -response_length - 1 : -1]
++
++                flat_to_rmpad = torch.full((batch_size * seqlen,), -1, dtype=torch.long, device=input_ids.device)
++                flat_to_rmpad[indices] = torch.arange(indices.numel(), dtype=torch.long, device=input_ids.device)
++                stu_flat_pos = stu_row_idx * seqlen + (seqlen - response_length - 1 + active_pos_idx)
++                stu_rmpad_idx = flat_to_rmpad[stu_flat_pos]
++                stu_valid = stu_rmpad_idx >= 0
++                safe_stu_idx = stu_rmpad_idx.clamp(min=0)
++                stu_active_logits = logits_rmpad.index_select(0, safe_stu_idx)
++            else:
++                output = self.actor_module(
++                    input_ids=input_ids,
++                    attention_mask=attention_mask,
++                    position_ids=position_ids,
++                    **multi_modal_inputs,
++                    use_cache=False,
++                )
++                logits = output.logits / temperature
++                resp_logits = logits[:, -response_length - 1 : -1, :]
++                log_probs = logprobs_from_logits(resp_logits, micro_batch["responses"], inplace_backward=False)
++                if calculate_entropy:
++                    entropy = verl_F.entropy_from_logits(resp_logits)
++                stu_active_logits = resp_logits[stu_row_idx, active_pos_idx]
++                stu_valid = torch.ones(stu_row_idx.shape[0], dtype=torch.bool, device=input_ids.device)
++
++        return entropy, log_probs, stu_active_logits, stu_valid
++
++    def _forward_teacher_logits_for_gt_jsd(
++        self,
++        micro_batch,
++        active_rows: torch.Tensor,
++        local_row_idx: torch.Tensor,
++        active_pos_idx: torch.Tensor,
++        temperature: float,
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        """Run stop-grad teacher forward on active rows and return temperature-scaled logits at active tokens."""
++        response_length = micro_batch["responses"].size(-1)
++        tch_input_ids = micro_batch["gt_teacher_input_ids"].index_select(0, active_rows)
++        tch_attention_mask = micro_batch["gt_teacher_attention_mask"].index_select(0, active_rows)
++        tch_position_ids = micro_batch["gt_teacher_position_ids"].index_select(0, active_rows)
++        num_active_rows, tch_seqlen = tch_input_ids.shape
++
++        with torch.no_grad():
++            with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
++                if tch_position_ids.dim() == 3:
++                    tch_position_ids = tch_position_ids.transpose(0, 1)
++
++                if self.use_remove_padding:
++                    tch_ids_rmpad, tch_indices, *_ = unpad_input(tch_input_ids.unsqueeze(-1), tch_attention_mask)
++                    tch_ids_rmpad = tch_ids_rmpad.transpose(0, 1)
++                    if tch_position_ids.dim() == 3:
++                        tch_pos_rmpad = (
++                            index_first_axis(rearrange(tch_position_ids, "c b s ... -> (b s) c ..."), tch_indices)
++                            .transpose(0, 1)
++                            .unsqueeze(1)
++                        )
++                    else:
++                        tch_pos_rmpad = index_first_axis(
++                            rearrange(tch_position_ids.unsqueeze(-1), "b s ... -> (b s) ..."), tch_indices
++                        ).transpose(0, 1)
++
++                    tch_out = self.actor_module(
++                        input_ids=tch_ids_rmpad,
++                        attention_mask=None,
++                        position_ids=tch_pos_rmpad,
++                        use_cache=False,
++                    )
++                    tch_logits_rmpad = tch_out.logits.squeeze(0) / temperature
++
++                    tch_flat_to_rmpad = torch.full(
++                        (num_active_rows * tch_seqlen,), -1, dtype=torch.long, device=tch_input_ids.device
++                    )
++                    tch_flat_to_rmpad[tch_indices] = torch.arange(
++                        tch_indices.numel(), dtype=torch.long, device=tch_input_ids.device
++                    )
++                    tch_flat_pos = local_row_idx * tch_seqlen + (tch_seqlen - response_length - 1 + active_pos_idx)
++                    tch_rmpad_idx = tch_flat_to_rmpad[tch_flat_pos]
++                    tch_valid = tch_rmpad_idx >= 0
++                    safe_tch_idx = tch_rmpad_idx.clamp(min=0)
++                    tch_active_logits = tch_logits_rmpad.index_select(0, safe_tch_idx)
++                else:
++                    tch_out = self.actor_module(
++                        input_ids=tch_input_ids,
++                        attention_mask=tch_attention_mask,
++                        position_ids=tch_position_ids,
++                        use_cache=False,
++                    )
++                    tch_resp_logits = tch_out.logits[:, -response_length - 1 : -1, :] / temperature
++                    tch_active_logits = tch_resp_logits[local_row_idx, active_pos_idx]
++                    tch_valid = torch.ones(local_row_idx.shape[0], dtype=torch.bool, device=tch_input_ids.device)
++
++        return tch_active_logits, tch_valid
++
++    def _forward_teacher_dummy_for_fsdp_sync(self, micro_batch) -> None:
++        """Run a minimal 16-token no-grad forward so FSDP all_gather stays lockstep when a rank has 0 active rows."""
++        device = micro_batch["input_ids"].device
++        dummy_len = min(16, micro_batch["input_ids"].size(-1))
++        dummy_ids = micro_batch["gt_teacher_input_ids"][:1, -dummy_len:].contiguous()
++        dummy_attn = torch.ones((1, dummy_len), dtype=micro_batch["attention_mask"].dtype, device=device)
++        dummy_pos = torch.arange(dummy_len, dtype=micro_batch["position_ids"].dtype, device=device).unsqueeze(0)
++        with torch.no_grad():
++            with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
++                if self.use_remove_padding:
++                    _ = self.actor_module(
++                        input_ids=dummy_ids,
++                        attention_mask=None,
++                        position_ids=dummy_pos,
++                        use_cache=False,
++                    )
++                else:
++                    _ = self.actor_module(
++                        input_ids=dummy_ids,
++                        attention_mask=dummy_attn,
++                        position_ids=dummy_pos,
++                        use_cache=False,
++                    )
++
+     def _optimizer_step(self):
+         assert self.config.grad_clip is not None
+ 
+@@ -857,6 +1056,25 @@ class DataParallelPPOActor(BasePPOActor):
+         use_rsipo_trust = use_opd_loss and "rsipo_trust" in data.batch.keys()
+         if use_rsipo_trust:
+             select_keys.append("rsipo_trust")
++        gt_jsd_coef = float(self.config.get("gt_jsd_coef", 0.0) or 0.0)
++        gt_jsd_topk = int(self.config.get("gt_jsd_topk", 50) or 50)
++        gt_jsd_loss_norm = str(self.config.get("gt_jsd_loss_norm", "active_tokens") or "active_tokens").strip().lower()
++        use_gt_jsd = (
++            gt_jsd_coef > 0.0
++            and "gt_jsd_step_mask" in data.batch.keys()
++            and "gt_teacher_input_ids" in data.batch.keys()
++            and "gt_teacher_attention_mask" in data.batch.keys()
++            and "gt_teacher_position_ids" in data.batch.keys()
++        )
++        if use_gt_jsd:
++            select_keys.extend(
++                [
++                    "gt_jsd_step_mask",
++                    "gt_teacher_input_ids",
++                    "gt_teacher_attention_mask",
++                    "gt_teacher_position_ids",
++                ]
++            )
+         skill_gen_same_step = use_skill_gen_loss and bool(self.config.get("skill_gen_same_step", False))
+         if multi_turn:
+             select_keys.append("loss_mask")
+@@ -910,19 +1128,84 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+                 self.actor_optimizer.zero_grad()
+ 
++                mb_gt_jsd_total_active_tokens = 0.0
++                mb_gt_jsd_total_response_tokens = 0.0
++                mb_gt_jsd_sum = 0.0
++                mb_gt_jsd_valid_tokens = 0.0
++                mb_gt_jsd_tch_ent_sum = 0.0
++                mb_gt_jsd_stu_ent_sum = 0.0
++                if use_gt_jsd:
++                    mb_tensors = mini_batch.batch if isinstance(mini_batch, DataProto) else mini_batch
++                    mb_resp_len = mb_tensors["responses"].size(1)
++                    mb_resp_mask_all = (
++                        mb_tensors["loss_mask"][:, -mb_resp_len:]
++                        if multi_turn
++                        else mb_tensors["attention_mask"][:, -mb_resp_len:]
++                    )
++                    mb_gt_step_mask_all = mb_tensors["gt_jsd_step_mask"].bool()
++                    mb_gt_jsd_total_active_tokens = float(
++                        (mb_resp_mask_all.bool() & mb_gt_step_mask_all.unsqueeze(-1)).sum().item()
++                    )
++                    mb_gt_jsd_total_response_tokens = float(mb_resp_mask_all.bool().sum().item())
++
+                 defer_sync = os.environ.get("RSI_FSDP_NO_SYNC", "0") == "1"
+                 if defer_sync and not isinstance(self.actor_module, FSDP):
+                     raise RuntimeError("RSI_FSDP_NO_SYNC currently supports FSDP1 only")
+                 self._performance_event("minibatch_start", minibatch=batch_idx, microbatches=len(micro_batches), defer_sync=defer_sync)
+                 for micro_index, data in enumerate(micro_batches):
+                     self._performance_event("forward_start", minibatch=batch_idx, micro=micro_index)
++                    # Support all hardwares
++                    if isinstance(data, DataProto):
++                        data = {**data.batch.to(get_torch_device().current_device()), **data.non_tensor_batch}
++                    else:
++                        data = data.to(get_torch_device().current_device())  # actor device is cpu when using offload
++
++                    tch_active_logits = None
++                    tch_valid = None
++                    stu_row_idx = None
++                    active_pos_idx = None
++                    local_has_active = False
++                    if use_gt_jsd:
++                        mb_responses = data["responses"]
++                        mb_resp_len = mb_responses.size(1)
++                        mb_resp_mask = (
++                            data["loss_mask"][:, -mb_resp_len:]
++                            if multi_turn
++                            else data["attention_mask"][:, -mb_resp_len:]
++                        )
++                        gt_step_mask = data["gt_jsd_step_mask"].bool()
++                        gt_token_mask = mb_resp_mask.bool() & gt_step_mask.unsqueeze(-1)
++                        active_rows = torch.nonzero(gt_step_mask, as_tuple=False).squeeze(-1)
++                        if active_rows.numel() > 0:
++                            local_row_idx, active_pos_idx = torch.nonzero(
++                                gt_token_mask.index_select(0, active_rows), as_tuple=True
++                            )
++                            stu_row_idx = active_rows.index_select(0, local_row_idx)
++                            local_has_active = bool(stu_row_idx.numel() > 0)
++
++                        if torch.distributed.is_initialized():
++                            sync_flag = torch.tensor(
++                                1 if local_has_active else 0, device=mb_responses.device, dtype=torch.int32
++                            )
++                            torch.distributed.all_reduce(sync_flag, op=torch.distributed.ReduceOp.MAX)
++                            any_rank_active = bool(sync_flag.item() > 0)
++                        else:
++                            any_rank_active = local_has_active
++
++                        if any_rank_active:
++                            if local_has_active:
++                                tch_active_logits, tch_valid = self._forward_teacher_logits_for_gt_jsd(
++                                    micro_batch=data,
++                                    active_rows=active_rows,
++                                    local_row_idx=local_row_idx,
++                                    active_pos_idx=active_pos_idx,
++                                    temperature=temperature,
++                                )
++                            else:
++                                self._forward_teacher_dummy_for_fsdp_sync(micro_batch=data)
++
+                     sync_context = self.actor_module.no_sync() if defer_sync and micro_index + 1 < len(micro_batches) else nullcontext()
+                     with sync_context:
+-                        # Support all hardwares
+-                        if isinstance(data, DataProto):
+-                            data = {**data.batch.to(get_torch_device().current_device()), **data.non_tensor_batch}
+-                        else:
+-                            data = data.to(get_torch_device().current_device())  # actor device is cpu when using offload
+                         responses = data["responses"]
+                         response_length = responses.size(1)
+                         attention_mask = data["attention_mask"]
+@@ -945,7 +1228,22 @@ class DataParallelPPOActor(BasePPOActor):
+                         calculate_entropy = False
+                         if entropy_coeff != 0:
+                             calculate_entropy = True
+-                        entropy, log_prob = self._forward_micro_batch(micro_batch=data, temperature=temperature, calculate_entropy=calculate_entropy)
++                        stu_active_logits = None
++                        stu_valid = None
++                        if local_has_active:
++                            entropy, log_prob, stu_active_logits, stu_valid = self._forward_micro_batch_for_gt_jsd(
++                                micro_batch=data,
++                                temperature=temperature,
++                                calculate_entropy=calculate_entropy,
++                                stu_row_idx=stu_row_idx,
++                                active_pos_idx=active_pos_idx,
++                            )
++                        else:
++                            entropy, log_prob = self._forward_micro_batch(
++                                micro_batch=data,
++                                temperature=temperature,
++                                calculate_entropy=calculate_entropy,
++                            )
+                     
+                         loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
+                         if loss_mode == "vanilla":
+@@ -1025,6 +1323,27 @@ class DataParallelPPOActor(BasePPOActor):
+                             loss = policy_loss * (len(data) / self.config.ppo_mini_batch_size)
+                         else:
+                             loss = policy_loss / self.gradient_accumulation
++
++                        if local_has_active and stu_active_logits is not None and tch_active_logits is not None:
++                            valid_pair = stu_valid & tch_valid
++                            if bool(valid_pair.any().item()):
++                                jsd_tokens, tch_ent, stu_ent = compute_top_k_union_jsd(
++                                    student_logits=stu_active_logits[valid_pair],
++                                    teacher_logits=tch_active_logits[valid_pair],
++                                    topk=gt_jsd_topk,
++                                )
++                                jsd_sum = jsd_tokens.sum()
++                                denom = (
++                                    mb_gt_jsd_total_response_tokens
++                                    if gt_jsd_loss_norm == "response_tokens"
++                                    else mb_gt_jsd_total_active_tokens
++                                )
++                                loss = loss + gt_jsd_coef * (jsd_sum / max(denom, 1.0))
++                                mb_gt_jsd_sum += float(jsd_sum.detach().item())
++                                mb_gt_jsd_valid_tokens += float(jsd_tokens.numel())
++                                mb_gt_jsd_tch_ent_sum += float(tch_ent.sum().detach().item())
++                                mb_gt_jsd_stu_ent_sum += float(stu_ent.sum().detach().item())
++
+                         self._performance_event("backward_start", minibatch=batch_idx, micro=micro_index)
+                         loss.backward()
+                         self._performance_event("backward_end", minibatch=batch_idx, micro=micro_index)
+@@ -1061,6 +1380,33 @@ class DataParallelPPOActor(BasePPOActor):
+                 grad_norm = self._optimizer_step()
+                 self._performance_event("optimizer_end", minibatch=batch_idx, grad_norm=float(grad_norm.detach()))
+                 data = {"actor/grad_norm": grad_norm.detach().item()}
++                if gt_jsd_coef > 0.0:
++                    active_denom = max(mb_gt_jsd_valid_tokens, 1.0)
++                    norm_denom = (
++                        max(mb_gt_jsd_total_response_tokens, 1.0)
++                        if gt_jsd_loss_norm == "response_tokens"
++                        else active_denom
++                    )
++                    data.update(
++                        {
++                            "actor/gt_jsd_coef": gt_jsd_coef if use_gt_jsd else 0.0,
++                            "actor/gt_jsd_loss": (mb_gt_jsd_sum / active_denom) if mb_gt_jsd_valid_tokens > 0 else 0.0,
++                            "actor/gt_jsd_weighted_loss": (
++                                gt_jsd_coef * (mb_gt_jsd_sum / norm_denom) if mb_gt_jsd_valid_tokens > 0 else 0.0
++                            ),
++                            "actor/gt_jsd_active_token_ratio": (
++                                mb_gt_jsd_total_active_tokens / max(mb_gt_jsd_total_response_tokens, 1.0)
++                                if use_gt_jsd
++                                else 0.0
++                            ),
++                            "actor/gt_jsd_teacher_entropy": (
++                                mb_gt_jsd_tch_ent_sum / active_denom if mb_gt_jsd_valid_tokens > 0 else 0.0
++                            ),
++                            "actor/gt_jsd_student_entropy": (
++                                mb_gt_jsd_stu_ent_sum / active_denom if mb_gt_jsd_valid_tokens > 0 else 0.0
++                            ),
++                        }
++                    )
+                 append_to_dict(metrics, data)
+                 if fold_skill_gen:
+                     skill_gen_metrics["actor/skill_gen_policy_grad_norm"] = policy_grad_norm

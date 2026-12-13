@@ -2,6 +2,8 @@
 
 本仓库面向 **NVIDIA H200 (141GB HBM3e, SXM NVLink, `sm_90`)** 配置，包含已打好补丁的 `RSIPO/` 代码（diff 见 `patches/rsipo_changes.patch`）与一键启动脚本，负责 **Search-QA 3B 完整 4 组主对照实验**（支持 `4 × H200` 串行或 `8 × H200` 两路并行）。
 
+> **新增隔离实验（GT-JSD Arm 2 & Arm 3）**：针对动作阶段错配的 GT-JSD 对照实验（`search_gt_jsd_all_turn` 与 `search_gt_jsd_answer_only`）已通过独立脚本 `scripts/run_gt_jsd_exp.sh` / `scripts/run_gt_jsd_queue.sh` 实现，所有日志与权重均严格隔离在 `$WORK_ROOT/logs_gt_jsd/`，不与本文档下方 `$WORK_ROOT/logs/` 中的原有 4 组实验混淆。详细说明与一键启动命令见 **[README_GT_JSD.md](README_GT_JSD.md)**。
+
 ---
 
 ## 一、H200 默认高吞吐配置

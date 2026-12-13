@@ -19,6 +19,7 @@ implement PPO
 """
 
 from collections import defaultdict
+import math
 
 import numpy as np
 import torch
@@ -589,6 +590,85 @@ def compute_opd_loss(
         opd_gate_active_ratio,
         opd_teacher_gap_mean,
     )
+
+
+def compute_top_k_union_jsd(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    topk: int = 50,
+):
+    """Compute exact per-token Top-K union symmetric Jensen-Shannon divergence.
+
+    Restricts both distributions to the deduplicated union of the student's and
+    teacher's top-K vocabulary tokens, renormalizes both onto that support, and
+    computes:
+        JSD(P || Q) = 0.5 * KL(P || M) + 0.5 * KL(Q || M),  M = 0.5 * (P + Q)
+    where teacher logits are strictly stop-grad (`detach()`).
+
+    Uses `logaddexp(log_p, log_q) - log(2)` for `log(M)` so the objective and its
+    gradients remain finite and exact even when P and Q are completely disjoint.
+
+    Args:
+        student_logits: Tensor of shape (N, V), temperature-scaled student logits (requires grad).
+        teacher_logits: Tensor of shape (N, V), temperature-scaled teacher logits (detached).
+        topk: Number of top tokens from each distribution (default 50).
+
+    Returns:
+        jsd: Tensor of shape (N,), values in [0, log(2)].
+        teacher_entropy: Detached tensor of shape (N,), entropy of renormalized teacher over union.
+        student_entropy: Detached tensor of shape (N,), entropy of renormalized student over union.
+    """
+    if student_logits.ndim != 2 or teacher_logits.ndim != 2:
+        raise ValueError(
+            f"Expected 2D (N, V) logits, got student={tuple(student_logits.shape)}, teacher={tuple(teacher_logits.shape)}"
+        )
+    if student_logits.shape != teacher_logits.shape:
+        raise ValueError(
+            f"student_logits shape {tuple(student_logits.shape)} != teacher_logits shape {tuple(teacher_logits.shape)}"
+        )
+
+    num_tokens, vocab_size = student_logits.shape
+    if num_tokens == 0:
+        empty = student_logits.new_empty((0,), dtype=torch.float32)
+        return empty, empty.detach(), empty.detach()
+
+    k = min(max(int(topk), 1), vocab_size)
+    tch_detached = teacher_logits.detach()
+
+    _, stu_topk_ids = torch.topk(student_logits.detach(), k=k, dim=-1)
+    _, tch_topk_ids = torch.topk(tch_detached, k=k, dim=-1)
+
+    # Deduplicate teacher top-K entries already present in student top-K.
+    is_dup = (tch_topk_ids.unsqueeze(-1) == stu_topk_ids.unsqueeze(-2)).any(dim=-1)
+    union_ids = torch.cat([stu_topk_ids, tch_topk_ids], dim=-1)  # (N, 2k)
+    valid_union = torch.cat(
+        [torch.ones_like(stu_topk_ids, dtype=torch.bool), ~is_dup],
+        dim=-1,
+    )
+
+    stu_u = torch.gather(student_logits, dim=-1, index=union_ids).float()
+    tch_u = torch.gather(tch_detached, dim=-1, index=union_ids).float()
+
+    neg_fill = stu_u.new_full((), -1e9)
+    zeros = torch.zeros_like(stu_u)
+
+    log_p = torch.log_softmax(torch.where(valid_union, tch_u, neg_fill), dim=-1)
+    log_q = torch.log_softmax(torch.where(valid_union, stu_u, neg_fill), dim=-1)
+
+    p = torch.where(valid_union, torch.exp(log_p), zeros)
+    q = torch.where(valid_union, torch.exp(log_q), zeros)
+
+    log_m = torch.logaddexp(log_p, log_q) - math.log(2.0)
+
+    kl_p_m = torch.where(valid_union, p * (log_p - log_m), zeros).sum(dim=-1)
+    kl_q_m = torch.where(valid_union, q * (log_q - log_m), zeros).sum(dim=-1)
+    jsd = torch.clamp(0.5 * (kl_p_m + kl_q_m), min=0.0)
+
+    with torch.no_grad():
+        teacher_entropy = -torch.where(valid_union, p * log_p, zeros).sum(dim=-1)
+        student_entropy = -torch.where(valid_union, q * log_q, zeros).sum(dim=-1)
+
+    return jsd, teacher_entropy, student_entropy
 
 
 def compute_policy_loss_gspo(

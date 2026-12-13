@@ -721,7 +721,20 @@ class TrajectoryCollector:
         global_step = (gen_batch.meta_info or {}).get("global_step")
 
         # Initial observations from the environment
-        obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs', None))
+        env_kwargs = gen_batch.non_tensor_batch.pop('env_kwargs', None)
+        obs, infos = envs.reset(kwargs=env_kwargs)
+
+        gt_batch = None
+        if env_kwargs is not None:
+            from rsipo.gt_jsd import serialize_ground_truth
+
+            gt_items = [
+                serialize_ground_truth(kw.get("ground_truth")) if isinstance(kw, dict) and "ground_truth" in kw else ""
+                for kw in env_kwargs
+            ]
+            if any(item and item != "[]" for item in gt_items):
+                gt_batch = np.empty(batch_size, dtype=object)
+                gt_batch[:] = gt_items
 
         lenght_obs = len(obs['text']) if obs['text'] is not None else len(obs['image'])
         assert len(gen_batch.batch) == lenght_obs, f"gen_batch size {len(gen_batch.batch)} does not match obs size {lenght_obs}"
@@ -793,6 +806,8 @@ class TrajectoryCollector:
 
             batch.non_tensor_batch['uid'] = uid_batch
             batch.non_tensor_batch['traj_uid'] = traj_uid
+            if gt_batch is not None:
+                batch.non_tensor_batch['ground_truth'] = gt_batch
             step_nums = np.full(batch_size, _step, dtype=np.int64)
             batch.non_tensor_batch['sample_id'] = sample_ids
             batch.non_tensor_batch['rollout_id'] = rollout_ids

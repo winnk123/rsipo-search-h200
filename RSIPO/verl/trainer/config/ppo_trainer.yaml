@@ -57,6 +57,15 @@ actor_rollout_ref:
     opd_loss_coef: 0.0 # OPD-style gated auxiliary distillation loss; 0 disables it. For SEED, enabling this uses teacher/OPD signals as loss instead of teacher advantage.
     opd_gate_beta: 5.0 # sigmoid sharpness for OPD teacher-student gap gating
     opd_gate_mode: "sigmoid" # "sigmoid" (default), "pos_adv", "pos_gap", or "pos_adv_and_gap"
+    gt_jsd_coef: 0.0 # GT-conditioned Top-K union symmetric JSD distillation loss; 0 disables it.
+    gt_jsd_topk: 50 # Top-K vocabulary truncation per distribution for symmetric JSD union support
+    gt_jsd_turn_scope: "all" # "all" (Arm 2: all turns of failed trajs) or "answer_only" (Arm 3: answer turn only)
+    gt_jsd_failed_only: True # Restrict GT-JSD to failed trajectories (episode_rewards < gt_jsd_failure_threshold)
+    gt_jsd_zero_pass_only: False # Optional: further restrict GT-JSD to 0/G all-fail prompt groups
+    gt_jsd_doc_hit_only: False # Optional: further restrict GT-JSD to turns where gold appears in <information>
+    gt_jsd_failure_threshold: 1.0 # Trajectory reward threshold below which a trajectory counts as failed
+    gt_jsd_warmup_steps: 10 # Hold GT-JSD disabled for global_steps <= gt_jsd_warmup_steps
+    gt_jsd_loss_norm: "active_tokens" # "active_tokens" (SD-Search Eq. 6) or "response_tokens"
     skill_gen_loss_coef: 0.0 # SEED skill-generation reward-weighted LM loss; 0 disables it.
     skill_gen_micro_batch_size_per_gpu: null # per-GPU micro batch size for long policy-vllm skill generation samples
     skill_gen_micro_batch_size: 1 # deprecated alias for skill_gen_micro_batch_size_per_gpu
