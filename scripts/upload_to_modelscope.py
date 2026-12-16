@@ -88,6 +88,7 @@ def main() -> None:
                 path_in_repo=f"{prefix}/{bundle_name}",
                 repo_id=args.repo_id,
                 repo_type="model",
+                token=token,
                 commit_message=f"Upload logs and metrics for {prefix}",
             )
 
@@ -106,6 +107,7 @@ def main() -> None:
                 folder_path=str(ckpt_dir),
                 path_in_repo=dest,
                 repo_type="model",
+                token=token,
                 commit_message=f"Upload HF checkpoint {dest}",
             )
 
