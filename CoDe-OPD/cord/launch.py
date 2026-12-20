@@ -253,10 +253,17 @@ def validate_assets(args, entries):
         raise ValueError("Benchmark assets are missing; follow README setup instructions: " + ", ".join(missing[:3]))
 
 
+def _runtime_dirs(output):
+    temporary = ROOT / "t" / hashlib.sha256(str(output).encode()).hexdigest()[:8]
+    env_ray_tmp = os.environ.get("RAY_TMPDIR", "").strip()
+    ray_tmpdir = Path(env_ray_tmp).expanduser().resolve() if env_ray_tmp else (ROOT / "r")
+    return temporary, ray_tmpdir
+
+
 def runtime_env(output, run_dir=None):
     env = os.environ.copy()
     runtime = output / ".runtime"
-    temporary = ROOT / "t" / hashlib.sha256(str(output).encode()).hexdigest()[:8]
+    temporary, ray_tmpdir = _runtime_dirs(output)
     paths = {
         "HF_HOME": runtime / "huggingface",
         "HF_HUB_CACHE": runtime / "huggingface/hub",
@@ -270,7 +277,7 @@ def runtime_env(output, run_dir=None):
         "TMPDIR": temporary,
         "TEMP": temporary,
         "TMP": temporary,
-        "RAY_TMPDIR": ROOT / "r",
+        "RAY_TMPDIR": ray_tmpdir,
     }
     for key, path in paths.items():
         path.mkdir(parents=True, exist_ok=True)
@@ -377,8 +384,9 @@ def main():
     validate_assets(args, entries)
     run_dir.mkdir(parents=True, exist_ok=False)
     from .storage import preflight
+    temporary, ray_tmpdir = _runtime_dirs(args.output_dir)
     budget = preflight(args.output_dir, run_dir, args.mode == "train",
-                       (ROOT / "outputs", ROOT / "r", ROOT / "t"), additional_gib=storage_budget_gib(args))
+                       (temporary, ray_tmpdir), additional_gib=storage_budget_gib(args))
     (run_dir / "config.json").write_text(json.dumps(values, indent=2) + "\n")
     (run_dir / "command.txt").write_text(shlex.join(cmd) + "\n")
     import importlib.metadata
