@@ -1,6 +1,10 @@
 # Runtime data, weights, caches, and logs (never commit)
 data/
 logs/
+outputs/
+CoDe-OPD/data/
+CoDe-OPD/outputs/
+CoDe-OPD/r/
 *.safetensors
 *.bin
 *.pt
