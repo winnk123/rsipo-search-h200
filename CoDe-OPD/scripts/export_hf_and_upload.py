@@ -4,12 +4,16 @@ and optionally upload deliverables (summary bundle + HF checkpoints) to ModelSco
 
 Never hardcode API tokens in code; pass MODELSCOPE_API_TOKEN via environment variable.
 """
+from __future__ import annotations
+
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
 import shutil
 import sys
+import time
 
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -106,12 +110,29 @@ def merge_fsdp_to_hf(actor_dir: Path, out_dir: Path, dtype: torch.dtype = torch.
     return out_dir
 
 
+def _retry_upload(fn, label: str, max_attempts: int = 3) -> None:
+    last_exc = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            fn()
+            return
+        except Exception as exc:
+            last_exc = exc
+            wait_s = 10 * attempt
+            print(f"[modelscope][WARN] {label} failed (attempt {attempt}/{max_attempts}): {exc}", file=sys.stderr)
+            if attempt < max_attempts:
+                print(f"[modelscope] Retrying in {wait_s}s ...", file=sys.stderr)
+                time.sleep(wait_s)
+    raise last_exc
+
+
 def upload_to_modelscope(
     repo_id: str,
     token: str,
     bundle_path: Path | None = None,
     hf_root: Path | None = None,
     private: bool = True,
+    max_attempts: int = 3,
 ) -> None:
     """Upload lightweight summary bundle and/or merged HF checkpoints to ModelScope."""
     from modelscope.hub.api import HubApi
@@ -128,26 +149,40 @@ def upload_to_modelscope(
 
     if bundle_path is not None and bundle_path.is_file():
         print(f"[modelscope] Uploading summary bundle: {bundle_path.name} -> {repo_id}")
-        api.upload_file(
-            path_or_fileobj=str(bundle_path),
-            path_in_repo=bundle_path.name,
-            repo_id=repo_id,
-            repo_type="model",
-            token=token,
-            commit_message=f"Upload {bundle_path.name}",
+        _retry_upload(
+            lambda: api.upload_file(
+                path_or_fileobj=str(bundle_path),
+                path_in_repo=bundle_path.name,
+                repo_id=repo_id,
+                repo_type="model",
+                token=token,
+                commit_message=f"Upload {bundle_path.name}",
+            ),
+            label=f"bundle {bundle_path.name}",
+            max_attempts=max_attempts,
         )
 
     if hf_root is not None and hf_root.is_dir():
+        repo_tag = hashlib.sha256(repo_id.encode()).hexdigest()[:10]
         for ckpt_dir in sorted(p for p in hf_root.iterdir() if p.is_dir()):
+            marker = ckpt_dir / f".uploaded_{repo_tag}"
+            if marker.is_file():
+                print(f"[modelscope] Skipping already-uploaded HF checkpoint: {ckpt_dir.name}")
+                continue
             print(f"[modelscope] Uploading HF checkpoint folder: {ckpt_dir.name} -> {repo_id}/{ckpt_dir.name}")
-            api.upload_folder(
-                repo_id=repo_id,
-                folder_path=str(ckpt_dir),
-                path_in_repo=ckpt_dir.name,
-                repo_type="model",
-                token=token,
-                commit_message=f"Upload HF checkpoint {ckpt_dir.name}",
+            _retry_upload(
+                lambda d=ckpt_dir: api.upload_folder(
+                    repo_id=repo_id,
+                    folder_path=str(d),
+                    path_in_repo=d.name,
+                    repo_type="model",
+                    token=token,
+                    commit_message=f"Upload HF checkpoint {d.name}",
+                ),
+                label=f"folder {ckpt_dir.name}",
+                max_attempts=max_attempts,
             )
+            marker.write_text(f"{repo_id}\n")
     print(f"[modelscope] Upload complete: https://modelscope.cn/models/{repo_id}")
 
 

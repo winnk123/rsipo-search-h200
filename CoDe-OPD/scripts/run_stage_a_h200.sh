@@ -40,6 +40,7 @@ export LOGGER="${LOGGER:-console}"
 export OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/outputs/h200_stage_a_tp2_${TASK}_s${SEED}}"
 SKIP_EVAL="${SKIP_EVAL:-0}"
 SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
+RESUME_SKIP_DONE="${RESUME_SKIP_DONE:-1}"
 AUTO_SETUP_WEBSHOP="${AUTO_SETUP_WEBSHOP:-1}"
 EXPORT_HF="${EXPORT_HF:-1}"
 EXPORT_STEPS="${EXPORT_STEPS:-60 150}"
@@ -85,10 +86,22 @@ fi
 mkdir -p "${OUT_ROOT}"
 FREE_GIB="$(df -BG --output=avail "${OUT_ROOT}" | tail -n 1 | tr -dc '0-9')"
 NUM_ARMS="$(wc -w <<< "${ARMS}" | tr -d ' ')"
-REQ_GIB=$((190 + 75 * (NUM_ARMS > 0 ? NUM_ARMS - 1 : 0)))
-echo "Free disk on ${OUT_ROOT}: ${FREE_GIB} GiB (required >= ${REQ_GIB} GiB for ${NUM_ARMS} arm(s) at SAVE_FREQ=${SAVE_FREQ})"
+REMAINING_ARMS=0
+for _arm in ${ARMS}; do
+  if [[ "${RESUME_SKIP_DONE}" == "1" ]] && python scripts/verify_deliverables.py "${OUT_ROOT}/${_arm}" \
+      --method "${_arm}" --gpus "${GPUS}" --steps "${STEPS}" >/dev/null 2>&1; then
+    continue
+  fi
+  REMAINING_ARMS=$((REMAINING_ARMS + 1))
+done
+if [[ "${REMAINING_ARMS}" -eq 0 ]]; then
+  REQ_GIB=64
+else
+  REQ_GIB=$((190 + 75 * (REMAINING_ARMS - 1)))
+fi
+echo "Free disk on ${OUT_ROOT}: ${FREE_GIB} GiB (required >= ${REQ_GIB} GiB for ${REMAINING_ARMS}/${NUM_ARMS} remaining arm(s) at SAVE_FREQ=${SAVE_FREQ})"
 if [[ "${FREE_GIB}" -lt "${REQ_GIB}" ]]; then
-  echo "ERROR: Need >=${REQ_GIB} GiB free disk on ${OUT_ROOT} (64 GiB reserve + checkpoints + HF exports for ${NUM_ARMS} arms), found ${FREE_GIB} GiB. Point OUT_ROOT to a larger disk or set SAVE_FREQ=60." >&2
+  echo "ERROR: Need >=${REQ_GIB} GiB free disk on ${OUT_ROOT} (64 GiB reserve + checkpoints + HF exports for ${REMAINING_ARMS} remaining arms), found ${FREE_GIB} GiB. Point OUT_ROOT to a larger disk or set SAVE_FREQ=60." >&2
   exit 1
 fi
 python - << 'PYEOF'
@@ -176,37 +189,43 @@ LOCK_FILE="${OUT_ROOT}/.archive_upload.lock"
 # 4. Run each arm: train -> 500-goal 4-pass eval -> verify -> immediate per-arm HF export & ModelScope upload
 for method in ${ARMS}; do
   ARM_DIR="${OUT_ROOT}/${method}"
-  echo ""
-  echo "============================================================"
-  echo " >>> [TRAIN] ${TASK} | ${method} (seed=${SEED}, TP=${TP}) -> ${ARM_DIR}"
-  echo "============================================================"
-  bash scripts/run_stage_a.sh "${method}" "${ARM_DIR}"
-
-  if [[ "${SKIP_EVAL}" != "1" ]]; then
+  if [[ "${RESUME_SKIP_DONE}" == "1" ]] && python scripts/verify_deliverables.py "${ARM_DIR}" \
+      --method "${method}" --gpus "${GPUS}" --steps "${STEPS}" >/dev/null 2>&1; then
+    echo ""
+    echo ">>> [RESUME] ${method} already completed & verified at ${ARM_DIR}; skipping train/eval and syncing archive/upload."
+  else
     echo ""
     echo "============================================================"
-    echo " >>> [EVAL] ${TASK} | ${method} (global_step_${STEPS}, 4 passes)"
+    echo " >>> [TRAIN] ${TASK} | ${method} (seed=${SEED}, TP=${TP}) -> ${ARM_DIR}"
     echo "============================================================"
-    bash scripts/evaluate.sh \
-      --task "${TASK}" \
-      --method "${method}" \
-      --model "${MODEL}" \
-      --gpus "${GPUS}" \
-      --tensor-parallel "${TP}" \
-      --micro-batch-size "${MICRO_BS}" \
-      --logprob-micro-batch-size "${LOGPROB_MICRO_BS}" \
-      --gpu-memory-utilization "${GPU_MEM_UTIL}" \
-      --seed "${SEED}" \
-      --output-dir "${ARM_DIR}" \
-      --checkpoint "${ARM_DIR}/checkpoints/global_step_${STEPS}"
-  fi
+    bash scripts/run_stage_a.sh "${method}" "${ARM_DIR}"
 
-  echo ""
-  echo ">>> [VERIFY] Checking deliverables for ${method}..."
-  python scripts/verify_deliverables.py "${ARM_DIR}" \
-    --method "${method}" \
-    --gpus "${GPUS}" \
-    --steps "${STEPS}"
+    if [[ "${SKIP_EVAL}" != "1" ]]; then
+      echo ""
+      echo "============================================================"
+      echo " >>> [EVAL] ${TASK} | ${method} (global_step_${STEPS}, 4 passes)"
+      echo "============================================================"
+      bash scripts/evaluate.sh \
+        --task "${TASK}" \
+        --method "${method}" \
+        --model "${MODEL}" \
+        --gpus "${GPUS}" \
+        --tensor-parallel "${TP}" \
+        --micro-batch-size "${MICRO_BS}" \
+        --logprob-micro-batch-size "${LOGPROB_MICRO_BS}" \
+        --gpu-memory-utilization "${GPU_MEM_UTIL}" \
+        --seed "${SEED}" \
+        --output-dir "${ARM_DIR}" \
+        --checkpoint "${ARM_DIR}/checkpoints/global_step_${STEPS}"
+    fi
+
+    echo ""
+    echo ">>> [VERIFY] Checking deliverables for ${method}..."
+    python scripts/verify_deliverables.py "${ARM_DIR}" \
+      --method "${method}" \
+      --gpus "${GPUS}" \
+      --steps "${STEPS}"
+  fi
 
   if [[ "${EXPORT_HF}" == "1" ]]; then
     mkdir -p "${HF_ROOT}"
@@ -247,7 +266,9 @@ for method in ${ARMS}; do
       if [[ -d "${HF_ROOT}" ]]; then
         UPLOAD_ARGS+=(--hf-root "${HF_ROOT}")
       fi
-      python scripts/export_hf_and_upload.py upload "${UPLOAD_ARGS[@]}"
+      if ! python scripts/export_hf_and_upload.py upload "${UPLOAD_ARGS[@]}"; then
+        echo "[WARN] ModelScope upload failed for ${method} after retries; local artifacts are intact at ${OUT_ROOT}. Continuing to next arm." >&2
+      fi
     fi
   }
 
